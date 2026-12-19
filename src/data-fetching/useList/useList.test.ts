@@ -267,6 +267,7 @@ describe('useList', () => {
     const fetchSpy = vi.spyOn(global, 'fetch')
     await users.reload()
     expect(fetchSpy.mock.lastCall?.[0]).toContain('start=0&limit=4')
+    expect(fetchSpy.mock.lastCall?.[0]).toBe(users.url)
     expect(names()).toStrictEqual(twoPages)
     fetchSpy.mockRestore()
 
@@ -301,6 +302,54 @@ describe('useList', () => {
       ]),
     )
     expect(users.start).toBe(0)
+  })
+
+  it('keeps the rows of a request apart from a filter that changed after it started', async () => {
+    const query = ref('user')
+    const users = useList({
+      baseUrl,
+      doctype: 'User',
+      fields: ['name', 'email'],
+      filters: { email: ['like', query] },
+      limit: 2,
+      refetch: false,
+      immediate: false,
+    })
+    const fetchSpy = vi.spyOn(global, 'fetch')
+    const fetching = users.fetch()
+    query.value = 'user1'
+    await fetching
+    expect(decodeURIComponent(String(fetchSpy.mock.lastCall?.[0]))).toContain(
+      '%user%',
+    )
+    fetchSpy.mockRestore()
+
+    // The loaded rows are of the old filter, so the next page does not follow
+    // them: the new filter loads from its first row.
+    users.next()
+    await vi.waitFor(() =>
+      expect(users.data).toStrictEqual([
+        { name: 'User1', email: 'user1@example.com' },
+      ]),
+    )
+  })
+
+  it('loads from the previous page when nothing is loaded yet', async () => {
+    const users = useList({
+      baseUrl,
+      doctype: 'User',
+      fields: ['name'],
+      start: 1,
+      limit: 2,
+      immediate: false,
+    })
+    users.previous()
+    await vi.waitFor(() =>
+      expect(users.data?.map((user) => user.name)).toStrictEqual([
+        'User1',
+        'User2',
+      ]),
+    )
   })
 
   it('dynamic filters should refetch the list', async () => {

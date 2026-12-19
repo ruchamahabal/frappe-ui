@@ -7,7 +7,6 @@ import {
   ref,
   toRaw,
   toValue,
-  watch,
 } from 'vue'
 import {
   AfterFetchContext,
@@ -49,56 +48,64 @@ export function useList<T extends { name: string }>(
     transform,
   } = options
 
-  const _start = ref(start || 0)
+  const firstStart = start || 0
   const _limit = ref(limit || 20)
 
-  function getUrl(start: number, limit: number) {
+  // The request without the rows it asks for.
+  const query = computed(() => {
     const parsedFilters = filters ? parseFilters(filters) : null
     const _fields = fields ? toValue(fields) : []
-    const params = makeGetParams({
+    return makeGetParams({
       fields: _fields.length ? JSON.stringify(_fields) : null,
       filters: parsedFilters ? JSON.stringify(parsedFilters) : null,
       order_by: toValue(orderBy),
-      start,
-      limit,
       group_by: groupBy,
       parent: parent,
       debug: debug,
     })
-    if (url) {
-      return `${baseUrl}${url}?${params}`
-    }
-    return `${baseUrl}/api/v2/document/${doctype}?${params}`
-  }
+  })
 
-  const _url = computed(() => getUrl(_start.value, _limit.value))
-
-  // The offsets of the rows loaded so far, and of the rows `data` holds after
-  // the newest request. The request asks for the rows from `from`. Only a page
-  // after the loaded rows is added to them. Every other request asks again for
-  // all loaded pages and replaces them, so a reload or the refetch after a
-  // write does not add the last page a second time.
-  let loaded = { start: _start.value, end: _start.value }
-  let range = getRange()
-
-  function getRange() {
-    const start = Math.min(loaded.start, _start.value)
-    const end = _start.value + _limit.value
-    const isNextPage = end > loaded.end && loaded.end > start
-    return { start, end, from: isNextPage ? loaded.end : start }
-  }
-
-  // Rows of the old filters or order do not belong to the new ones, so the
-  // list starts again from its first page. `sync`, so the fetch that follows
-  // the change already asks for that page.
-  watch(
-    () => getUrl(0, 0),
-    () => {
-      _start.value = start || 0
-      loaded = { start: _start.value, end: _start.value }
-    },
-    { flush: 'sync' },
+  // The page belongs to one query. When the filters, the fields or the order
+  // change, the list is at its first page again.
+  const page = ref({ query: query.value, start: firstStart })
+  const _start = computed(() =>
+    page.value.query === query.value ? page.value.start : firstStart,
   )
+
+  const path = `${baseUrl}${url || `/api/v2/document/${doctype}`}`
+  const _url = computed(() =>
+    getRangeUrl(path, query.value, _start.value, _limit.value),
+  )
+
+  // The rows loaded so far, and the query they belong to. Not reactive: a
+  // response must not change the URL, or `refetch` would fetch again.
+  let loaded = { query: query.value, start: firstStart, end: firstStart }
+
+  // The URL a fetch for the page at `pageUrl` sends. `next()` asks only for
+  // the rows after the loaded ones. Every other fetch asks again for all
+  // loaded pages, so a reload or the refetch after a write does not add the
+  // last page a second time.
+  function getRequestUrl(pageUrl: string) {
+    const { query, start, end } = parseRangeUrl(pageUrl)
+    const hasRows = loaded.query === query && loaded.end > loaded.start
+    const first = Math.min(hasRows ? loaded.start : firstStart, start)
+    const from = hasRows && end > loaded.end ? loaded.end : first
+    return getRangeUrl(path, query, from, end - from)
+  }
+
+  // Adds the rows of a response to the loaded rows if they follow them in the
+  // same query. Rows of any other request replace the loaded rows.
+  function addRows(rows: T[], requestUrl: string) {
+    const { query, start, end } = parseRangeUrl(requestUrl)
+    const isNextPage =
+      query === loaded.query &&
+      start === loaded.end &&
+      loaded.end > loaded.start
+    loaded = { query, start: isNextPage ? loaded.start : start, end }
+    hasResponse = true
+    hasNextPage.value = rows.length >= end - start
+    return setRows(isNextPage ? [...(rawRows || []), ...rows] : rows)
+  }
 
   // Every row loaded so far, as the server sent it. This is the one copy that
   // changes: pages and row updates land here, and IndexedDB stores it.
@@ -154,23 +161,14 @@ export function useList<T extends { name: string }>(
   const fetchOptions: UseFetchOptions = {
     immediate,
     refetch,
+    // `ctx.url` is the page URL as it was when the fetch started, so a filter
+    // that changes right after it does not change this request.
     beforeFetch(ctx) {
       requests.beforeFetch(ctx)
-      range = getRange()
-      return { url: getUrl(range.from, range.end - range.from) }
+      return { url: getRequestUrl(ctx.url) }
     },
     initialData: initialData || null,
-    afterFetch: handleAfterFetch<T>({
-      ...options,
-      getRawRows: () => rawRows,
-      setRows(rows) {
-        hasResponse = true
-        loaded = { start: range.start, end: range.end }
-        return setRows(rows)
-      },
-      getRange: () => range,
-      hasNextPage,
-    }),
+    afterFetch: handleAfterFetch<T>({ ...options, addRows, hasNextPage }),
     onFetchError: requests.onFetchError(handleFetchError<T>(options)),
   }
 
@@ -207,13 +205,11 @@ export function useList<T extends { name: string }>(
     })
   }
 
-  const next = () => {
-    _start.value += _limit.value
-    if (!refetch) execute()
-  }
+  const next = () => setStart(_start.value + _limit.value)
+  const previous = () => setStart(Math.max(0, _start.value - _limit.value))
 
-  const previous = () => {
-    _start.value = Math.max(0, _start.value - _limit.value)
+  function setStart(start: number) {
+    page.value = { query: query.value, start }
     if (!refetch) execute()
   }
 
@@ -360,7 +356,9 @@ export function useList<T extends { name: string }>(
     isFinished,
     canAbort,
     aborted,
-    url: _url,
+    get url() {
+      return getRequestUrl(_url.value)
+    },
     abort,
     next,
     previous,
@@ -403,14 +401,10 @@ function canUseCachedFallback(error: unknown, staleOnError: boolean) {
 
 function handleAfterFetch<T extends { name: string }>({
   onSuccess,
-  getRawRows,
-  setRows,
-  getRange,
+  addRows,
   hasNextPage,
 }: UseListOptions<T> & {
-  getRawRows: () => T[] | null
-  setRows: (rows: T[]) => T[]
-  getRange: () => { start: number; end: number; from: number }
+  addRows: (rows: T[], requestUrl: string) => T[]
   hasNextPage: Ref<boolean>
 }) {
   return function (
@@ -426,18 +420,10 @@ function handleAfterFetch<T extends { name: string }>({
           row.name = String(row.name)
         }
       }
-      let range = getRange()
+      let rows = addRows(resultData, ctx.context.url)
       if (ctx.data.has_next_page != null) {
         hasNextPage.value = ctx.data.has_next_page
-      } else {
-        hasNextPage.value = resultData.length >= range.end - range.from
       }
-
-      let rawRows =
-        range.from > range.start
-          ? [...(getRawRows() || []), ...resultData]
-          : resultData
-      let rows = setRows(rawRows)
       ctx.data.data = rows
       if (onSuccess) {
         try {
@@ -450,6 +436,27 @@ function handleAfterFetch<T extends { name: string }>({
 
     return ctx
   } as UseFetchOptions['afterFetch']
+}
+
+function getRangeUrl(
+  path: string,
+  query: string,
+  start: number,
+  limit: number,
+) {
+  const params = new URLSearchParams(query)
+  params.set('start', String(start))
+  params.set('limit', String(limit))
+  return `${path}?${params}`
+}
+
+function parseRangeUrl(url: string) {
+  const params = new URLSearchParams(url.split('?')[1])
+  const start = Number(params.get('start'))
+  const end = start + Number(params.get('limit'))
+  params.delete('start')
+  params.delete('limit')
+  return { query: params.toString(), start, end }
 }
 
 function applyTransform<T>(rows: T[], transform?: (data: T[]) => T[]) {
