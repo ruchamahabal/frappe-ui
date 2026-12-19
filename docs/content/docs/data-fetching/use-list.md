@@ -140,7 +140,7 @@ time.
 | `url`                           | `string`                  | The full request URL.                                                                               |
 | `canAbort`                      | `boolean`                 | `true` while a fetch that can be aborted is in flight.                                              |
 | `aborted`                       | `boolean`                 | `true` if the last fetch was aborted.                                                               |
-| `reload()`                      | `() => Promise`           | Fetches again from `start`. Resolves even if it fails, so check `error`. Also available as `execute()` and `fetch()`. |
+| `reload()`                      | `() => Promise`           | Fetches the list again. Resolves even if it fails, so check `error`. Also available as `execute()` and `fetch()`. |
 | `abort()`                       | `() => void`              | Aborts the fetch in flight. This sets `error` and calls `onError`.                                  |
 | `next()`                        | `() => void`              | Moves `start` forward one page and fetches it.                                                      |
 | `previous()`                    | `() => void`              | Moves `start` back one page and fetches it.                                                         |
