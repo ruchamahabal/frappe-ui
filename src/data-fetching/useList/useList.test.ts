@@ -251,6 +251,58 @@ describe('useList', () => {
     expect(users.hasPreviousPage).toBe(false)
   })
 
+  it('loads the loaded pages again, once, on reload, write and previous()', async () => {
+    const users = useList({
+      baseUrl,
+      doctype: 'User',
+      fields: ['name'],
+      limit: 2,
+    })
+    const names = () => users.data?.map((user) => user.name)
+    const twoPages = ['User1', 'User2', 'User3', 'User4']
+    await vi.waitFor(() => expect(users.data).toHaveLength(2))
+    users.next()
+    await vi.waitFor(() => expect(names()).toStrictEqual(twoPages))
+
+    const fetchSpy = vi.spyOn(global, 'fetch')
+    await users.reload()
+    expect(fetchSpy.mock.lastCall?.[0]).toContain('start=0&limit=4')
+    expect(names()).toStrictEqual(twoPages)
+    fetchSpy.mockRestore()
+
+    // The mock server keeps the row, so the refetch brings it back.
+    await users.delete.submit({ name: 'User1' })
+    await vi.waitFor(() => expect(names()).toStrictEqual(twoPages))
+
+    users.next()
+    await vi.waitFor(() => expect(users.data).toHaveLength(6))
+    users.previous()
+    await vi.waitFor(() => expect(names()).toStrictEqual(twoPages))
+    expect(users.start).toBe(2)
+  })
+
+  it('starts from the first page when the filters change after next()', async () => {
+    const query = ref('user')
+    const users = useList({
+      baseUrl,
+      doctype: 'User',
+      fields: ['name', 'email'],
+      filters: { email: ['like', query] },
+      limit: 2,
+    })
+    await vi.waitFor(() => expect(users.data).toHaveLength(2))
+    users.next()
+    await vi.waitFor(() => expect(users.data).toHaveLength(4))
+
+    query.value = 'user1'
+    await vi.waitFor(() =>
+      expect(users.data).toStrictEqual([
+        { name: 'User1', email: 'user1@example.com' },
+      ]),
+    )
+    expect(users.start).toBe(0)
+  })
+
   it('dynamic filters should refetch the list', async () => {
     const query = ref('user1')
     const users = useList({

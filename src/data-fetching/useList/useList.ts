@@ -7,6 +7,7 @@ import {
   ref,
   toRaw,
   toValue,
+  watch,
 } from 'vue'
 import {
   AfterFetchContext,
@@ -51,15 +52,15 @@ export function useList<T extends { name: string }>(
   const _start = ref(start || 0)
   const _limit = ref(limit || 20)
 
-  const _url = computed(() => {
+  function getUrl(start: number, limit: number) {
     const parsedFilters = filters ? parseFilters(filters) : null
     const _fields = fields ? toValue(fields) : []
     const params = makeGetParams({
       fields: _fields.length ? JSON.stringify(_fields) : null,
       filters: parsedFilters ? JSON.stringify(parsedFilters) : null,
       order_by: toValue(orderBy),
-      start: _start.value,
-      limit: _limit.value,
+      start,
+      limit,
       group_by: groupBy,
       parent: parent,
       debug: debug,
@@ -68,7 +69,36 @@ export function useList<T extends { name: string }>(
       return `${baseUrl}${url}?${params}`
     }
     return `${baseUrl}/api/v2/document/${doctype}?${params}`
-  })
+  }
+
+  const _url = computed(() => getUrl(_start.value, _limit.value))
+
+  // The offsets of the rows loaded so far, and of the rows `data` holds after
+  // the newest request. The request asks for the rows from `from`. Only a page
+  // after the loaded rows is added to them. Every other request asks again for
+  // all loaded pages and replaces them, so a reload or the refetch after a
+  // write does not add the last page a second time.
+  let loaded = { start: _start.value, end: _start.value }
+  let range = getRange()
+
+  function getRange() {
+    const start = Math.min(loaded.start, _start.value)
+    const end = _start.value + _limit.value
+    const isNextPage = end > loaded.end && loaded.end > start
+    return { start, end, from: isNextPage ? loaded.end : start }
+  }
+
+  // Rows of the old filters or order do not belong to the new ones, so the
+  // list starts again from its first page. `sync`, so the fetch that follows
+  // the change already asks for that page.
+  watch(
+    () => getUrl(0, 0),
+    () => {
+      _start.value = start || 0
+      loaded = { start: _start.value, end: _start.value }
+    },
+    { flush: 'sync' },
+  )
 
   // Every row loaded so far, as the server sent it. This is the one copy that
   // changes: pages and row updates land here, and IndexedDB stores it.
@@ -124,17 +154,21 @@ export function useList<T extends { name: string }>(
   const fetchOptions: UseFetchOptions = {
     immediate,
     refetch,
-    beforeFetch: requests.beforeFetch,
+    beforeFetch(ctx) {
+      requests.beforeFetch(ctx)
+      range = getRange()
+      return { url: getUrl(range.from, range.end - range.from) }
+    },
     initialData: initialData || null,
     afterFetch: handleAfterFetch<T>({
       ...options,
       getRawRows: () => rawRows,
       setRows(rows) {
         hasResponse = true
+        loaded = { start: range.start, end: range.end }
         return setRows(rows)
       },
-      _start,
-      _limit,
+      getRange: () => range,
       hasNextPage,
     }),
     onFetchError: requests.onFetchError(handleFetchError<T>(options)),
@@ -371,14 +405,12 @@ function handleAfterFetch<T extends { name: string }>({
   onSuccess,
   getRawRows,
   setRows,
-  _start,
-  _limit,
+  getRange,
   hasNextPage,
 }: UseListOptions<T> & {
   getRawRows: () => T[] | null
   setRows: (rows: T[]) => T[]
-  _start: Ref<number>
-  _limit: Ref<number>
+  getRange: () => { start: number; end: number; from: number }
   hasNextPage: Ref<boolean>
 }) {
   return function (
@@ -394,16 +426,17 @@ function handleAfterFetch<T extends { name: string }>({
           row.name = String(row.name)
         }
       }
+      let range = getRange()
       if (ctx.data.has_next_page != null) {
         hasNextPage.value = ctx.data.has_next_page
       } else {
-        hasNextPage.value = resultData.length < _limit.value ? false : true
+        hasNextPage.value = resultData.length >= range.end - range.from
       }
 
       let rawRows =
-        _start.value === 0
-          ? resultData
-          : [...(getRawRows() || []), ...resultData]
+        range.from > range.start
+          ? [...(getRawRows() || []), ...resultData]
+          : resultData
       let rows = setRows(rawRows)
       ctx.data.data = rows
       if (onSuccess) {
